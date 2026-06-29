@@ -57,6 +57,7 @@ import io.aeron.status.LocalSocketAddressStatus;
 import io.aeron.status.ReadableCounter;
 import org.agrona.CloseHelper;
 import org.agrona.DirectBuffer;
+import org.agrona.ExpandableArrayBuffer;
 import org.agrona.ExpandableRingBuffer;
 import org.agrona.MutableDirectBuffer;
 import org.agrona.SemanticVersion;
@@ -133,6 +134,7 @@ final class ConsensusModuleAgent
     private long terminationPosition = NULL_POSITION;
     private long terminationLeadershipTermId = NULL_VALUE;
     private long notifiedCommitPosition = 0;
+    private long ingressInterceptorCommitPosition = 0;
     private long lastAppendPosition = NULL_POSITION;
     private long lastQuorumBacktrackCommitPosition = NULL_POSITION;
     private long timeOfLastLogUpdateNs = 0;
@@ -171,6 +173,9 @@ final class ConsensusModuleAgent
     private final IngressAdapter ingressAdapter;
     private final EgressPublisher egressPublisher;
     private final LogPublisher logPublisher;
+    private final IngressMessageInterceptor ingressMessageInterceptor;
+    private final IngressMessageInterceptor.Result ingressInterceptorResult = new IngressMessageInterceptor.Result();
+    private final ExpandableArrayBuffer ingressReplacementBuffer = new ExpandableArrayBuffer();
     private final LogAdapter logAdapter;
     private final ConsensusAdapter consensusAdapter;
     private final ConsensusPublisher consensusPublisher = new ConsensusPublisher();
@@ -242,6 +247,7 @@ final class ConsensusModuleAgent
         role(Cluster.Role.FOLLOWER);
 
         sessionManager = new SessionManager(ctx, activeMembers, consensusPublisher);
+        ingressMessageInterceptor = ctx.ingressMessageInterceptor();
 
         ClusterMember.addClusterMemberIds(activeMembers, clusterMemberByIdMap);
         thisMember = ClusterMember.determineMember(activeMembers, memberId, ctx.memberEndpoints());
@@ -793,19 +799,79 @@ final class ConsensusModuleAgent
             if (null != session && session.isOpen())
             {
                 final long timestamp = clusterClock.time();
-                if (logPublisher.appendMessage(
-                    leadershipTermId, clusterSessionId, timestamp, buffer, offset, length) > 0)
+                ingressInterceptorResult.reset();
+                try
                 {
-                    session.timeOfLastActivityNs(clusterClock.convertToNanos(timestamp));
+                    ingressMessageInterceptor.onIngressMessage(
+                        leadershipTermId,
+                        session,
+                        timestamp,
+                        buffer,
+                        offset,
+                        length,
+                        ingressReplacementBuffer,
+                        ingressInterceptorResult);
                 }
-                else
+                catch (final Exception ex)
                 {
+                    ctx.countedErrorHandler().onError(ex);
                     return ControlledFragmentHandler.Action.ABORT;
+                }
+
+                switch (ingressInterceptorResult.action())
+                {
+                    case APPEND_ORIGINAL:
+                        if (!appendIngressMessage(leadershipTermId, session, timestamp, buffer, offset, length))
+                        {
+                            return ControlledFragmentHandler.Action.ABORT;
+                        }
+                        break;
+
+                    case APPEND_REPLACEMENT:
+                        if (!appendIngressMessage(
+                            leadershipTermId,
+                            session,
+                            timestamp,
+                            ingressReplacementBuffer,
+                            0,
+                            ingressInterceptorResult.replacementLength()))
+                        {
+                            return ControlledFragmentHandler.Action.ABORT;
+                        }
+                        break;
+
+                    case REJECT:
+                        session.timeOfLastActivityNs(clusterClock.convertToNanos(timestamp));
+                        break;
+
+                    case ABORT:
+                        return ControlledFragmentHandler.Action.ABORT;
                 }
             }
         }
 
         return ControlledFragmentHandler.Action.CONTINUE;
+    }
+
+    private boolean appendIngressMessage(
+        final long leadershipTermId,
+        final ClusterSession session,
+        final long timestamp,
+        final DirectBuffer buffer,
+        final int offset,
+        final int length)
+    {
+        final long appendPosition = logPublisher.appendMessage(
+            leadershipTermId, session.id(), timestamp, buffer, offset, length);
+
+        if (appendPosition > 0)
+        {
+            session.timeOfLastActivityNs(clusterClock.convertToNanos(timestamp));
+            notifyIngressMessageAppended(leadershipTermId, session, timestamp, buffer, offset, length, appendPosition);
+            return true;
+        }
+
+        return false;
     }
 
     void onSessionKeepAlive(final long leadershipTermId, final long clusterSessionId, final Header header)
@@ -1020,6 +1086,7 @@ final class ConsensusModuleAgent
             leaderId == leaderMember.id())
         {
             notifiedCommitPosition = max(notifiedCommitPosition, commitPosition);
+            notifyIngressInterceptorCommitPosition(leadershipTermId, notifiedCommitPosition);
             timeOfLastLogUpdateNs = nowNs;
         }
         else if (leadershipTermId > this.leadershipTermId)
@@ -1079,6 +1146,7 @@ final class ConsensusModuleAgent
             if (leaderMember.id() == leaderMemberId && Cluster.Role.FOLLOWER == role)
             {
                 notifiedCommitPosition = max(notifiedCommitPosition, logPosition);
+                notifyIngressInterceptorCommitPosition(leadershipTermId, notifiedCommitPosition);
                 timeOfLastLogUpdateNs = nowNs;
             }
         }
@@ -1292,10 +1360,16 @@ final class ConsensusModuleAgent
 
     void role(final Cluster.Role newRole)
     {
+        role(newRole, leadershipTermId);
+    }
+
+    void role(final Cluster.Role newRole, final long leadershipTermId)
+    {
         if (newRole != role)
         {
             logRoleChange(memberId, role, newRole);
             role = newRole;
+            notifyIngressInterceptorRoleChange(newRole, leadershipTermId);
             if (!clusterRoleCounter.isClosed())
             {
                 clusterRoleCounter.set(newRole.code());
@@ -1348,7 +1422,7 @@ final class ConsensusModuleAgent
             sessionManager.clearSessionsAfter(logPosition, leadershipTermId);
             sessionManager.disconnectSessions();
 
-            commitPosition.setRelease(logPosition);
+            setCommitPosition(leadershipTermId, logPosition);
             restoreUncommittedEntries(logPosition);
 
             final CountersReader counters = ctx.aeron().countersReader();
@@ -1807,7 +1881,7 @@ final class ConsensusModuleAgent
             logAdapter.poll(stopPosition);
             final long position = logAdapter.position();
 
-            if (commitPosition.proposeMaxRelease(position))
+            if (proposeMaxCommitPosition(leadershipTermId, position))
             {
                 workCount++;
             }
@@ -1882,7 +1956,7 @@ final class ConsensusModuleAgent
 
         final long logPosition = election.logPosition();
         notifiedCommitPosition = max(notifiedCommitPosition, logPosition);
-        commitPosition.setRelease(logPosition);
+        setCommitPosition(leadershipTermId, logPosition);
         updateMemberDetails(election.leader());
 
         connectIngress();
@@ -1956,7 +2030,7 @@ final class ConsensusModuleAgent
                 leadershipTermId,
                 currentAppendPosition,
                 APPEND_POSITION_FLAG_CATCHUP);
-            commitPosition.proposeMaxRelease(logAdapter.position());
+            proposeMaxCommitPosition(leadershipTermId, logAdapter.position());
         }
 
         if (nowNs > (timeOfLastAppendPositionUpdateNs + leaderHeartbeatTimeoutNs) &&
@@ -2456,7 +2530,7 @@ final class ConsensusModuleAgent
                         return 1;
                     }
 
-                    commitPosition.proposeMaxRelease(logAdapter.position());
+                    proposeMaxCommitPosition(leadershipTermId, logAdapter.position());
                     workCount += ingressAdapter.poll();
                     workCount += count;
                 }
@@ -2763,7 +2837,7 @@ final class ConsensusModuleAgent
         }
 
         timerService.currentTime(clusterClock.time());
-        commitPosition.setRelease(snapshot.logPosition());
+        setCommitPosition(snapshot.leadershipTermId(), snapshot.logPosition());
         leadershipTermId(snapshot.leadershipTermId());
         expectedAckPosition = snapshot.logPosition();
     }
@@ -2860,7 +2934,7 @@ final class ConsensusModuleAgent
 
             publishCommitPosition(quorumPosition, leadershipTermId);
 
-            commitPosition.proposeMaxRelease(quorumPosition);
+            proposeMaxCommitPosition(leadershipTermId, quorumPosition);
             timeOfLastLogUpdateNs = nowNs;
 
             sweepUncommittedEntriesTo(quorumPosition);
@@ -2878,6 +2952,71 @@ final class ConsensusModuleAgent
             {
                 consensusPublisher.commitPosition(member.publication(), leadershipTermId, commitPosition, memberId);
             }
+        }
+    }
+
+    private void setCommitPosition(final long leadershipTermId, final long logPosition)
+    {
+        commitPosition.setRelease(logPosition);
+        notifyIngressInterceptorCommitPosition(leadershipTermId, logPosition);
+    }
+
+    private boolean proposeMaxCommitPosition(final long leadershipTermId, final long logPosition)
+    {
+        if (commitPosition.proposeMaxRelease(logPosition))
+        {
+            notifyIngressInterceptorCommitPosition(leadershipTermId, logPosition);
+            return true;
+        }
+
+        return false;
+    }
+
+    private void notifyIngressInterceptorCommitPosition(final long leadershipTermId, final long logPosition)
+    {
+        if (logPosition > ingressInterceptorCommitPosition)
+        {
+            try
+            {
+                ingressMessageInterceptor.onCommitPosition(leadershipTermId, logPosition);
+                ingressInterceptorCommitPosition = logPosition;
+            }
+            catch (final Exception ex)
+            {
+                ctx.countedErrorHandler().onError(ex);
+            }
+        }
+    }
+
+    private void notifyIngressMessageAppended(
+        final long leadershipTermId,
+        final ClusterSession session,
+        final long timestamp,
+        final DirectBuffer buffer,
+        final int offset,
+        final int length,
+        final long appendPosition)
+    {
+        try
+        {
+            ingressMessageInterceptor.onIngressMessageAppended(
+                leadershipTermId, session, timestamp, buffer, offset, length, appendPosition);
+        }
+        catch (final Exception ex)
+        {
+            ctx.countedErrorHandler().onError(ex);
+        }
+    }
+
+    private void notifyIngressInterceptorRoleChange(final Cluster.Role role, final long leadershipTermId)
+    {
+        try
+        {
+            ingressMessageInterceptor.onRoleChange(role, leadershipTermId);
+        }
+        catch (final Exception ex)
+        {
+            ctx.countedErrorHandler().onError(ex);
         }
     }
 

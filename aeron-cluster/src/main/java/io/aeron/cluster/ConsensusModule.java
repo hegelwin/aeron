@@ -1642,6 +1642,7 @@ public final class ConsensusModule implements AutoCloseable
         private TimerServiceSupplier timerServiceSupplier;
         private Function<Context, LongConsumer> clusterTimeConsumerSupplier;
         private ConsensusModuleExtension consensusModuleExtension;
+        private IngressMessageInterceptor ingressMessageInterceptor = IngressMessageInterceptor.APPEND_ORIGINAL;
         private DistinctErrorLog errorLog;
         private ErrorHandler errorHandler;
         private AtomicCounter errorCounter;
@@ -4223,6 +4224,33 @@ public final class ConsensusModule implements AutoCloseable
         public ConsensusModuleExtension consensusModuleExtension()
         {
             return consensusModuleExtension;
+        }
+
+        /**
+         * Register an interceptor for application ingress messages before they are appended to the cluster log.
+         *
+         * @param ingressMessageInterceptor interceptor for application ingress messages.
+         * @return this for a fluent API.
+         */
+        public Context ingressMessageInterceptor(final IngressMessageInterceptor ingressMessageInterceptor)
+        {
+            if (null == ingressMessageInterceptor)
+            {
+                throw new NullPointerException("ingressMessageInterceptor");
+            }
+
+            this.ingressMessageInterceptor = ingressMessageInterceptor;
+            return this;
+        }
+
+        /**
+         * Interceptor for application ingress messages before they are appended to the cluster log.
+         *
+         * @return interceptor for application ingress messages.
+         */
+        public IngressMessageInterceptor ingressMessageInterceptor()
+        {
+            return ingressMessageInterceptor;
         }
 
         /**

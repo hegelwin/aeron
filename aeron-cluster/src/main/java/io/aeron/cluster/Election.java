@@ -1389,21 +1389,21 @@ class Election
             {
                 case CANVASS:
                     resetMembers();
-                    consensusModuleAgent.role(Cluster.Role.FOLLOWER);
+                    consensusModuleAgent.role(Cluster.Role.FOLLOWER, leadershipTermId);
                     break;
 
                 case CANDIDATE_BALLOT:
-                    consensusModuleAgent.role(Cluster.Role.CANDIDATE);
+                    consensusModuleAgent.role(Cluster.Role.CANDIDATE, candidateTermId);
                     break;
 
                 case LEADER_LOG_REPLICATION:
-                    consensusModuleAgent.role(Cluster.Role.LEADER);
+                    consensusModuleAgent.role(Cluster.Role.LEADER, leadershipTermId);
                     logSessionId = consensusModuleAgent.addLogPublication(appendPosition);
                     break;
 
                 case FOLLOWER_LOG_REPLICATION:
                 case FOLLOWER_REPLAY:
-                    consensusModuleAgent.role(Cluster.Role.FOLLOWER);
+                    consensusModuleAgent.role(Cluster.Role.FOLLOWER, leadershipTermId);
                     break;
 
                 default:

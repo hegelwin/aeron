@@ -32,6 +32,7 @@ import io.aeron.cluster.service.Cluster;
 import io.aeron.cluster.service.ClusterMarkFile;
 import io.aeron.cluster.service.ClusterTerminationException;
 import io.aeron.driver.DutyCycleTracker;
+import io.aeron.logbuffer.ControlledFragmentHandler;
 import io.aeron.logbuffer.Header;
 import io.aeron.security.AuthorisationService;
 import io.aeron.security.DefaultAuthenticatorSupplier;
@@ -39,10 +40,13 @@ import io.aeron.status.ReadableCounter;
 import io.aeron.test.TestContexts;
 import io.aeron.test.Tests;
 import io.aeron.test.cluster.TestClusterClock;
+import org.agrona.DirectBuffer;
+import org.agrona.MutableDirectBuffer;
 import org.agrona.collections.MutableLong;
 import org.agrona.concurrent.AgentInvoker;
 import org.agrona.concurrent.CountedErrorHandler;
 import org.agrona.concurrent.NoOpIdleStrategy;
+import org.agrona.concurrent.UnsafeBuffer;
 import org.agrona.concurrent.status.AtomicCounter;
 import org.agrona.concurrent.status.CountersManager;
 import org.junit.jupiter.api.BeforeEach;
@@ -501,6 +505,369 @@ class ConsensusModuleAgentTest
     }
 
     @Test
+    void shouldAppendReplacementIngressMessageFromInterceptor()
+    {
+        final TestClusterClock clock = new TestClusterClock(TimeUnit.MILLISECONDS);
+        final byte[] replacement = { 8, 9, 10 };
+        final IngressMessageInterceptor interceptor = mock(IngressMessageInterceptor.class);
+        doAnswer((invocation) ->
+        {
+            final MutableDirectBuffer replacementBuffer = invocation.getArgument(6);
+            final IngressMessageInterceptor.Result result = invocation.getArgument(7);
+
+            replacementBuffer.putBytes(0, replacement);
+            result.appendReplacement(replacement.length);
+            return null;
+        }).when(interceptor).onIngressMessage(
+            anyLong(), any(), anyLong(), any(), anyInt(), anyInt(), any(), any());
+
+        ctx.epochClock(clock.asEpochClock())
+            .clusterClock(clock)
+            .ingressMessageInterceptor(interceptor);
+
+        final ConsensusModuleAgent agent = new ConsensusModuleAgent(ctx);
+        final ClusterSession session = openSession(agent, clock);
+        final UnsafeBuffer original = new UnsafeBuffer(new byte[] { 1, 2, 3 });
+        when(mockLogPublisher.appendMessage(
+            anyLong(), anyLong(), anyLong(), any(DirectBuffer.class), anyInt(), anyInt())).thenReturn(512L);
+        clock.update(777, TimeUnit.MILLISECONDS);
+
+        assertSame(
+            ControlledFragmentHandler.Action.CONTINUE,
+            agent.onIngressMessage(7, session.id(), original, 0, original.capacity()));
+
+        final ArgumentCaptor<DirectBuffer> bufferCaptor = ArgumentCaptor.forClass(DirectBuffer.class);
+        verify(mockLogPublisher).appendMessage(
+            eq(7L), eq(session.id()), eq(777L), bufferCaptor.capture(), eq(0), eq(replacement.length));
+        final byte[] appended = new byte[replacement.length];
+        bufferCaptor.getValue().getBytes(0, appended);
+        assertEquals(replacement[0], appended[0]);
+        assertEquals(replacement[1], appended[1]);
+        assertEquals(replacement[2], appended[2]);
+
+        verify(interceptor).onIngressMessageAppended(
+            eq(7L),
+            eq(session),
+            eq(777L),
+            eq(bufferCaptor.getValue()),
+            eq(0),
+            eq(replacement.length),
+            eq(512L));
+    }
+
+    @Test
+    void shouldNotifyInterceptorWhenOriginalIngressMessageIsAppended()
+    {
+        final TestClusterClock clock = new TestClusterClock(TimeUnit.MILLISECONDS);
+        final IngressMessageInterceptor interceptor = mock(IngressMessageInterceptor.class);
+        ctx.epochClock(clock.asEpochClock())
+            .clusterClock(clock)
+            .ingressMessageInterceptor(interceptor);
+
+        final ConsensusModuleAgent agent = new ConsensusModuleAgent(ctx);
+        final ClusterSession session = openSession(agent, clock);
+        final UnsafeBuffer original = new UnsafeBuffer(new byte[] { 1, 2, 3 });
+        when(mockLogPublisher.appendMessage(
+            anyLong(), anyLong(), anyLong(), any(DirectBuffer.class), anyInt(), anyInt())).thenReturn(512L);
+        clock.update(777, TimeUnit.MILLISECONDS);
+
+        assertSame(
+            ControlledFragmentHandler.Action.CONTINUE,
+            agent.onIngressMessage(7, session.id(), original, 0, original.capacity()));
+
+        final InOrder inOrder = Mockito.inOrder(interceptor, mockLogPublisher);
+        inOrder.verify(interceptor).onIngressMessage(
+            eq(7L), eq(session), eq(777L), eq(original), eq(0), eq(original.capacity()), any(), any());
+        inOrder.verify(mockLogPublisher).appendMessage(
+            eq(7L), eq(session.id()), eq(777L), eq(original), eq(0), eq(original.capacity()));
+        inOrder.verify(interceptor).onIngressMessageAppended(
+            eq(7L), eq(session), eq(777L), eq(original), eq(0), eq(original.capacity()), eq(512L));
+    }
+
+    @Test
+    void shouldReportAppendedNotificationFailureWithoutAbortingAppendedIngress()
+    {
+        final TestClusterClock clock = new TestClusterClock(TimeUnit.MILLISECONDS);
+        final CountedErrorHandler errorHandler = mock(CountedErrorHandler.class);
+        final RuntimeException expectedException = new RuntimeException("expected");
+        final IngressMessageInterceptor interceptor = mock(IngressMessageInterceptor.class);
+        doAnswer((invocation) ->
+        {
+            throw expectedException;
+        }).when(interceptor).onIngressMessageAppended(
+            anyLong(), any(), anyLong(), any(), anyInt(), anyInt(), anyLong());
+
+        ctx.countedErrorHandler(errorHandler)
+            .epochClock(clock.asEpochClock())
+            .clusterClock(clock)
+            .ingressMessageInterceptor(interceptor);
+
+        final ConsensusModuleAgent agent = new ConsensusModuleAgent(ctx);
+        final ClusterSession session = openSession(agent, clock);
+        final UnsafeBuffer original = new UnsafeBuffer(new byte[] { 1, 2, 3 });
+        when(mockLogPublisher.appendMessage(
+            anyLong(), anyLong(), anyLong(), any(DirectBuffer.class), anyInt(), anyInt())).thenReturn(512L);
+
+        assertSame(
+            ControlledFragmentHandler.Action.CONTINUE,
+            agent.onIngressMessage(7, session.id(), original, 0, original.capacity()));
+
+        verify(errorHandler).onError(expectedException);
+        verify(mockLogPublisher).appendMessage(
+            eq(7L), eq(session.id()), anyLong(), eq(original), eq(0), eq(original.capacity()));
+    }
+
+    @Test
+    void shouldNotNotifyInterceptorWhenIngressAppendDoesNotComplete()
+    {
+        final TestClusterClock clock = new TestClusterClock(TimeUnit.MILLISECONDS);
+        final IngressMessageInterceptor interceptor = mock(IngressMessageInterceptor.class);
+        ctx.epochClock(clock.asEpochClock())
+            .clusterClock(clock)
+            .ingressMessageInterceptor(interceptor);
+
+        final ConsensusModuleAgent agent = new ConsensusModuleAgent(ctx);
+        final ClusterSession session = openSession(agent, clock);
+        final UnsafeBuffer original = new UnsafeBuffer(new byte[] { 1, 2, 3 });
+        when(mockLogPublisher.appendMessage(
+            anyLong(), anyLong(), anyLong(), any(DirectBuffer.class), anyInt(), anyInt())).thenReturn(-1L);
+
+        assertSame(
+            ControlledFragmentHandler.Action.ABORT,
+            agent.onIngressMessage(7, session.id(), original, 0, original.capacity()));
+
+        verify(interceptor, Mockito.never()).onIngressMessageAppended(
+            anyLong(), any(), anyLong(), any(), anyInt(), anyInt(), anyLong());
+    }
+
+    @Test
+    void shouldNotNotifyInterceptorWhenReplacementIngressAppendDoesNotComplete()
+    {
+        final TestClusterClock clock = new TestClusterClock(TimeUnit.MILLISECONDS);
+        final IngressMessageInterceptor interceptor = mock(IngressMessageInterceptor.class);
+        doAnswer((invocation) ->
+        {
+            final IngressMessageInterceptor.Result result = invocation.getArgument(7);
+            result.appendReplacement(0);
+            return null;
+        }).when(interceptor).onIngressMessage(
+            anyLong(), any(), anyLong(), any(), anyInt(), anyInt(), any(), any());
+
+        ctx.epochClock(clock.asEpochClock())
+            .clusterClock(clock)
+            .ingressMessageInterceptor(interceptor);
+
+        final ConsensusModuleAgent agent = new ConsensusModuleAgent(ctx);
+        final ClusterSession session = openSession(agent, clock);
+        final UnsafeBuffer original = new UnsafeBuffer(new byte[] { 1, 2, 3 });
+        when(mockLogPublisher.appendMessage(
+            anyLong(), anyLong(), anyLong(), any(DirectBuffer.class), anyInt(), anyInt())).thenReturn(-1L);
+
+        assertSame(
+            ControlledFragmentHandler.Action.ABORT,
+            agent.onIngressMessage(7, session.id(), original, 0, original.capacity()));
+
+        verify(interceptor, Mockito.never()).onIngressMessageAppended(
+            anyLong(), any(), anyLong(), any(), anyInt(), anyInt(), anyLong());
+    }
+
+    @Test
+    void shouldAbortIngressMessageWhenInterceptorThrowsBeforeAppend()
+    {
+        final TestClusterClock clock = new TestClusterClock(TimeUnit.MILLISECONDS);
+        final CountedErrorHandler errorHandler = mock(CountedErrorHandler.class);
+        final RuntimeException expectedException = new RuntimeException("expected");
+        final IngressMessageInterceptor interceptor = mock(IngressMessageInterceptor.class);
+        doAnswer((invocation) ->
+        {
+            throw expectedException;
+        }).when(interceptor).onIngressMessage(
+            anyLong(), any(), anyLong(), any(), anyInt(), anyInt(), any(), any());
+
+        ctx.countedErrorHandler(errorHandler)
+            .epochClock(clock.asEpochClock())
+            .clusterClock(clock)
+            .ingressMessageInterceptor(interceptor);
+
+        final ConsensusModuleAgent agent = new ConsensusModuleAgent(ctx);
+        final ClusterSession session = openSession(agent, clock);
+        final UnsafeBuffer original = new UnsafeBuffer(new byte[] { 1, 2, 3 });
+        reset(mockLogPublisher);
+
+        assertSame(
+            ControlledFragmentHandler.Action.ABORT,
+            agent.onIngressMessage(7, session.id(), original, 0, original.capacity()));
+
+        verify(errorHandler).onError(expectedException);
+        verify(mockLogPublisher, Mockito.never()).appendMessage(
+            anyLong(), anyLong(), anyLong(), any(DirectBuffer.class), anyInt(), anyInt());
+    }
+
+    @Test
+    void shouldConsumeRejectedIngressMessageWithoutAppending()
+    {
+        final TestClusterClock clock = new TestClusterClock(TimeUnit.MILLISECONDS);
+        final IngressMessageInterceptor interceptor = mock(IngressMessageInterceptor.class);
+        doAnswer((invocation) ->
+        {
+            final IngressMessageInterceptor.Result result = invocation.getArgument(7);
+            result.reject();
+            return null;
+        }).when(interceptor).onIngressMessage(
+            anyLong(), any(), anyLong(), any(), anyInt(), anyInt(), any(), any());
+
+        ctx.epochClock(clock.asEpochClock())
+            .clusterClock(clock)
+            .ingressMessageInterceptor(interceptor);
+
+        final ConsensusModuleAgent agent = new ConsensusModuleAgent(ctx);
+        final ClusterSession session = openSession(agent, clock);
+        final UnsafeBuffer original = new UnsafeBuffer(new byte[] { 1, 2, 3 });
+        reset(mockLogPublisher);
+        clock.update(777, TimeUnit.MILLISECONDS);
+
+        assertSame(
+            ControlledFragmentHandler.Action.CONTINUE,
+            agent.onIngressMessage(7, session.id(), original, 0, original.capacity()));
+
+        verify(mockLogPublisher, Mockito.never()).appendMessage(
+            anyLong(), anyLong(), anyLong(), any(DirectBuffer.class), anyInt(), anyInt());
+        verify(interceptor, Mockito.never()).onIngressMessageAppended(
+            anyLong(), any(), anyLong(), any(), anyInt(), anyInt(), anyLong());
+    }
+
+    @Test
+    void shouldNotifyInterceptorWhenFollowerCommitPositionAdvances()
+    {
+        final TestClusterClock clock = new TestClusterClock(TimeUnit.MILLISECONDS);
+        final IngressMessageInterceptor interceptor = mock(IngressMessageInterceptor.class);
+        ctx.epochClock(clock.asEpochClock())
+            .clusterClock(clock)
+            .ingressMessageInterceptor(interceptor);
+
+        final ConsensusModuleAgent agent = new ConsensusModuleAgent(ctx);
+        final ClusterMember leader = new ClusterMember(19, "", "", "", "", "", "");
+        final long leadershipTermId = 42;
+        agent.role(Cluster.Role.FOLLOWER);
+        agent.leadershipTermId(leadershipTermId);
+        Tests.setField(agent, "leaderMember", leader);
+
+        agent.onCommitPosition(leadershipTermId, 100, leader.id());
+        agent.onCommitPosition(leadershipTermId, 50, leader.id());
+        agent.onCommitPosition(leadershipTermId, 200, leader.id());
+
+        verify(interceptor).onCommitPosition(leadershipTermId, 100);
+        verify(interceptor).onCommitPosition(leadershipTermId, 200);
+        verify(interceptor, Mockito.never()).onCommitPosition(leadershipTermId, 50);
+    }
+
+    @Test
+    void shouldReportCommitPositionNotificationFailureWithoutAdvancingNotificationWatermark()
+    {
+        final TestClusterClock clock = new TestClusterClock(TimeUnit.MILLISECONDS);
+        final CountedErrorHandler errorHandler = mock(CountedErrorHandler.class);
+        final RuntimeException expectedException = new RuntimeException("expected");
+        final IngressMessageInterceptor interceptor = mock(IngressMessageInterceptor.class);
+        doAnswer((invocation) ->
+        {
+            throw expectedException;
+        }).when(interceptor).onCommitPosition(anyLong(), anyLong());
+
+        ctx.countedErrorHandler(errorHandler)
+            .epochClock(clock.asEpochClock())
+            .clusterClock(clock)
+            .ingressMessageInterceptor(interceptor);
+
+        final ConsensusModuleAgent agent = new ConsensusModuleAgent(ctx);
+        final ClusterMember leader = new ClusterMember(19, "", "", "", "", "", "");
+        final long leadershipTermId = 42;
+        agent.role(Cluster.Role.FOLLOWER);
+        agent.leadershipTermId(leadershipTermId);
+        Tests.setField(agent, "leaderMember", leader);
+
+        agent.onCommitPosition(leadershipTermId, 100, leader.id());
+        agent.onCommitPosition(leadershipTermId, 100, leader.id());
+
+        verify(interceptor, Mockito.times(2)).onCommitPosition(leadershipTermId, 100);
+        verify(errorHandler, Mockito.times(2)).onError(expectedException);
+    }
+
+    @Test
+    void shouldNotifyInterceptorWhenRoleChanges()
+    {
+        final TestClusterClock clock = new TestClusterClock(TimeUnit.MILLISECONDS);
+        final IngressMessageInterceptor interceptor = mock(IngressMessageInterceptor.class);
+        ctx.epochClock(clock.asEpochClock())
+            .clusterClock(clock)
+            .ingressMessageInterceptor(interceptor);
+
+        final ConsensusModuleAgent agent = new ConsensusModuleAgent(ctx);
+        final long leadershipTermId = 42;
+        agent.leadershipTermId(leadershipTermId);
+
+        agent.role(Cluster.Role.LEADER, leadershipTermId);
+
+        verify(interceptor).onRoleChange(Cluster.Role.LEADER, leadershipTermId);
+    }
+
+    @Test
+    void shouldReportRoleChangeNotificationFailure()
+    {
+        final TestClusterClock clock = new TestClusterClock(TimeUnit.MILLISECONDS);
+        final CountedErrorHandler errorHandler = mock(CountedErrorHandler.class);
+        final RuntimeException expectedException = new RuntimeException("expected");
+        final IngressMessageInterceptor interceptor = mock(IngressMessageInterceptor.class);
+        doAnswer((invocation) ->
+        {
+            throw expectedException;
+        }).when(interceptor).onRoleChange(any(), anyLong());
+
+        ctx.countedErrorHandler(errorHandler)
+            .epochClock(clock.asEpochClock())
+            .clusterClock(clock)
+            .ingressMessageInterceptor(interceptor);
+
+        final ConsensusModuleAgent agent = new ConsensusModuleAgent(ctx);
+
+        agent.role(Cluster.Role.LEADER, 42);
+
+        assertEquals(Cluster.Role.LEADER, agent.role());
+        verify(errorHandler).onError(expectedException);
+    }
+
+    @Test
+    void shouldAbortIngressMessageWhenInterceptorAborts()
+    {
+        final TestClusterClock clock = new TestClusterClock(TimeUnit.MILLISECONDS);
+        final IngressMessageInterceptor interceptor = mock(IngressMessageInterceptor.class);
+        doAnswer((invocation) ->
+        {
+            final IngressMessageInterceptor.Result result = invocation.getArgument(7);
+            result.abort();
+            return null;
+        }).when(interceptor).onIngressMessage(
+            anyLong(), any(), anyLong(), any(), anyInt(), anyInt(), any(), any());
+
+        ctx.epochClock(clock.asEpochClock())
+            .clusterClock(clock)
+            .ingressMessageInterceptor(interceptor);
+
+        final ConsensusModuleAgent agent = new ConsensusModuleAgent(ctx);
+        final ClusterSession session = openSession(agent, clock);
+        final UnsafeBuffer original = new UnsafeBuffer(new byte[] { 1, 2, 3 });
+        reset(mockLogPublisher);
+
+        assertSame(
+            ControlledFragmentHandler.Action.ABORT,
+            agent.onIngressMessage(7, session.id(), original, 0, original.capacity()));
+
+        verify(mockLogPublisher, Mockito.never()).appendMessage(
+            anyLong(), anyLong(), anyLong(), any(DirectBuffer.class), anyInt(), anyInt());
+        verify(interceptor, Mockito.never()).onIngressMessageAppended(
+            anyLong(), any(), anyLong(), any(), anyInt(), anyInt(), anyLong());
+    }
+
+    @Test
     void shouldThrowExceptionOnUnknownSchemaAndNoAdapter()
     {
         final TestClusterClock clock = new TestClusterClock(TimeUnit.MILLISECONDS);
@@ -833,5 +1200,20 @@ class ConsensusModuleAgentTest
                 assertEquals(timeOfLastUpdateNs, agent.timeOfLastLogUpdateNs());
             }
         }
+    }
+
+    private ClusterSession openSession(final ConsensusModuleAgent agent, final TestClusterClock clock)
+    {
+        agent.state(ConsensusModule.State.ACTIVE, "");
+        agent.role(Cluster.Role.LEADER);
+        Tests.setField(agent, "leadershipTermId", 7L);
+        Tests.setField(agent, "appendPosition", mock(ReadableCounter.class));
+        agent.onSessionConnect(1L, 2, PROTOCOL_SEMANTIC_VERSION, RESPONSE_CHANNEL_ONE, new byte[0], "", header);
+        agent.doWork();
+
+        final ArgumentCaptor<ClusterSession> sessionCaptor = ArgumentCaptor.forClass(ClusterSession.class);
+        verify(mockLogPublisher).appendSessionOpen(sessionCaptor.capture(), anyLong(), eq(clock.time()));
+        reset(mockLogPublisher);
+        return sessionCaptor.getValue();
     }
 }
