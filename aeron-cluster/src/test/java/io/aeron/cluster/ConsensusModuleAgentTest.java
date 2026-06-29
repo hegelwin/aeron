@@ -421,7 +421,7 @@ class ConsensusModuleAgentTest
         agent.doWork();
 
         assertEquals(ConsensusModule.State.ACTIVE.code(), stateCounter.get());
-        assertEquals(NEUTRAL.code(), stateCounter.get());
+        assertEquals(NEUTRAL.code(), controlToggle.get());
 
         final InOrder inOrder = Mockito.inOrder(mockLogPublisher);
         inOrder.verify(mockLogPublisher).appendClusterAction(
