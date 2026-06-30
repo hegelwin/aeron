@@ -198,6 +198,10 @@ public final class ClusterTool
             action(operator::snapshot),
             "triggers a snapshot on the leader."));
 
+        COMMANDS.put("standby-snapshot", new ClusterToolCommand(
+            action(operator::standbySnapshot),
+            "triggers a snapshot on cluster standby nodes."));
+
         COMMANDS.put("suspend", new ClusterToolCommand(
             action(operator::suspend),
             "suspends appending to the log."));
@@ -556,6 +560,18 @@ public final class ClusterTool
     public static boolean snapshot(final File clusterDir, final PrintStream out)
     {
         return BACKWARD_COMPATIBLE_OPERATIONS.snapshot(clusterDir, out) == SUCCESS;
+    }
+
+    /**
+     * Instruct a cluster standby node to take a snapshot.
+     *
+     * @param clusterDir where the consensus module is running.
+     * @param out        to print the result of the operation.
+     * @return true is the operation was successfully requested.
+     */
+    public static boolean standbySnapshot(final File clusterDir, final PrintStream out)
+    {
+        return BACKWARD_COMPATIBLE_OPERATIONS.standbySnapshot(clusterDir, out) == SUCCESS;
     }
 
     /**

@@ -861,6 +861,26 @@ public class ClusterToolOperator
     }
 
     /**
+     * Instruct a cluster standby node to take a snapshot.
+     *
+     * @param clusterDir where the consensus module is running.
+     * @param out        to print the result of the operation.
+     * @return SUCCESS is the operation was successfully requested, else FAILURE
+     */
+    protected int standbySnapshot(final File clusterDir, final PrintStream out)
+    {
+        return toggleState(
+            out,
+            clusterDir,
+            false,
+            ConsensusModule.State.ACTIVE,
+            ClusterControl.ToggleState.STANDBY_SNAPSHOT,
+            ToggleApplication.CLUSTER_CONTROL,
+            true,
+            TimeUnit.SECONDS.toMillis(30)) ? SUCCESS : FAILURE;
+    }
+
+    /**
      * Instruct the cluster to suspend operation.
      *
      * @param clusterDir where the consensus module is running.
