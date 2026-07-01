@@ -1,0 +1,155 @@
+/*
+ * Copyright 2014-2025 Real Logic Limited.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.aeron.cluster;
+
+import io.aeron.Aeron;
+import io.aeron.FragmentAssembler;
+import io.aeron.Publication;
+import io.aeron.Subscription;
+import io.aeron.cluster.client.ClusterException;
+import io.aeron.cluster.codecs.MessageHeaderDecoder;
+import io.aeron.cluster.codecs.ServiceAckDecoder;
+import io.aeron.cluster.service.Cluster;
+import io.aeron.logbuffer.Header;
+import org.agrona.CloseHelper;
+import org.agrona.DirectBuffer;
+
+import java.util.Objects;
+
+/**
+ * Minimal public control surface for a non-voting standby service runner.
+ * <p>
+ * This helper deliberately does not participate in consensus. It only sends the
+ * service-container control messages required to join a replicated log as a
+ * standby service and exposes service acknowledgements so the standby runner can
+ * record completed standby snapshots in its local {@link RecordingLog}.
+ */
+public final class StandbyServiceControl implements AutoCloseable
+{
+    private static final int FRAGMENT_LIMIT = 25;
+
+    private final MessageHeaderDecoder messageHeaderDecoder = new MessageHeaderDecoder();
+    private final ServiceAckDecoder serviceAckDecoder = new ServiceAckDecoder();
+    private final Subscription serviceAckSubscription;
+    private final ServiceProxy serviceProxy;
+    private final FragmentAssembler fragmentAssembler = new FragmentAssembler(this::onFragment);
+
+    private ServiceAckHandler serviceAckHandler = null;
+
+    public StandbyServiceControl(
+        final Aeron aeron,
+        final String controlChannel,
+        final int serviceStreamId,
+        final int consensusModuleStreamId)
+    {
+        Objects.requireNonNull(aeron, "aeron");
+        Objects.requireNonNull(controlChannel, "controlChannel");
+        if (controlChannel.isBlank())
+        {
+            throw new ClusterException("controlChannel must be nonblank");
+        }
+        if (serviceStreamId <= 0 || consensusModuleStreamId <= 0)
+        {
+            throw new ClusterException("service control stream ids must be positive");
+        }
+
+        final Publication servicePublication = aeron.addPublication(controlChannel, serviceStreamId);
+        this.serviceProxy = new ServiceProxy(servicePublication);
+        this.serviceAckSubscription = aeron.addSubscription(controlChannel, consensusModuleStreamId);
+    }
+
+    public void joinStandbyLog(
+        final long logPosition,
+        final long maxLogPosition,
+        final int memberId,
+        final int logSessionId,
+        final int logStreamId,
+        final boolean isStartup,
+        final Cluster.Role role,
+        final String logChannel)
+    {
+        Objects.requireNonNull(role, "role");
+        Objects.requireNonNull(logChannel, "logChannel");
+        if (logChannel.isBlank())
+        {
+            throw new ClusterException("logChannel must be nonblank");
+        }
+
+        serviceProxy.joinLog(
+            logPosition,
+            maxLogPosition,
+            memberId,
+            logSessionId,
+            logStreamId,
+            isStartup,
+            role,
+            logChannel,
+            true);
+    }
+
+    public int pollServiceAcks(final ServiceAckHandler handler)
+    {
+        serviceAckHandler = Objects.requireNonNull(handler, "handler");
+        try
+        {
+            return serviceAckSubscription.poll(fragmentAssembler, FRAGMENT_LIMIT);
+        }
+        finally
+        {
+            serviceAckHandler = null;
+        }
+    }
+
+    public void close()
+    {
+        CloseHelper.quietClose(serviceAckSubscription);
+        CloseHelper.quietClose(serviceProxy);
+    }
+
+    private void onFragment(final DirectBuffer buffer, final int offset, final int length, final Header header)
+    {
+        messageHeaderDecoder.wrap(buffer, offset);
+
+        final int schemaId = messageHeaderDecoder.schemaId();
+        if (schemaId != MessageHeaderDecoder.SCHEMA_ID)
+        {
+            throw new ClusterException(
+                "expected schemaId=" + MessageHeaderDecoder.SCHEMA_ID + ", actual=" + schemaId);
+        }
+
+        if (ServiceAckDecoder.TEMPLATE_ID == messageHeaderDecoder.templateId())
+        {
+            serviceAckDecoder.wrap(
+                buffer,
+                offset + MessageHeaderDecoder.ENCODED_LENGTH,
+                messageHeaderDecoder.blockLength(),
+                messageHeaderDecoder.version());
+
+            serviceAckHandler.onServiceAck(
+                serviceAckDecoder.logPosition(),
+                serviceAckDecoder.timestamp(),
+                serviceAckDecoder.ackId(),
+                serviceAckDecoder.relevantId(),
+                serviceAckDecoder.serviceId());
+        }
+    }
+
+    @FunctionalInterface
+    public interface ServiceAckHandler
+    {
+        void onServiceAck(long logPosition, long timestamp, long ackId, long recordingId, int serviceId);
+    }
+}
