@@ -227,6 +227,46 @@ class ConsensusModuleContextTest
     }
 
     @Test
+    void shouldRejectStandbySnapshotTakingWithoutArchiveEndpoint()
+    {
+        context.takeStandbySnapshots(true);
+
+        final ClusterException exception = assertThrows(ClusterException.class, context::conclude);
+
+        assertEquals(
+            "ERROR - standbySnapshotArchiveEndpoint must be set when takeStandbySnapshots is enabled",
+            exception.getMessage());
+    }
+
+    @Test
+    void shouldRejectStandbySnapshotTakingWithArchiveEndpointThatIsTooLong()
+    {
+        context
+            .takeStandbySnapshots(true)
+            .standbySnapshotArchiveEndpoint("x".repeat(RecordingLog.MAX_ENDPOINT_LENGTH + 1));
+
+        final ClusterException exception = assertThrows(ClusterException.class, context::conclude);
+
+        assertEquals(
+            "ERROR - standbySnapshotArchiveEndpoint is too long: " +
+            (RecordingLog.MAX_ENDPOINT_LENGTH + 1) + " vs " + RecordingLog.MAX_ENDPOINT_LENGTH,
+            exception.getMessage());
+    }
+
+    @Test
+    void shouldAcceptStandbySnapshotTakingWithArchiveEndpoint()
+    {
+        context
+            .takeStandbySnapshots(true)
+            .standbySnapshotArchiveEndpoint("standby:9006");
+
+        context.conclude();
+
+        assertTrue(context.takeStandbySnapshots());
+        assertEquals("standby:9006", context.standbySnapshotArchiveEndpoint());
+    }
+
+    @Test
     void explicitTimerServiceSupplier()
     {
         final TimerServiceSupplier supplier = (clusterClock, timerHandler) -> null;

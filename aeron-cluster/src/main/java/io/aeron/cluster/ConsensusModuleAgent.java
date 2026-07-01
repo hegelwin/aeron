@@ -143,6 +143,7 @@ final class ConsensusModuleAgent
     private long timeOfLastLeaderUpdateNs;
     private long slowTickDeadlineNs = 0;
     private long markFileUpdateDeadlineNs = 0;
+    private int snapshotActionFlags = CLUSTER_ACTION_FLAGS_DEFAULT;
 
     private final ClusterMember[] activeMembers;
     private final ClusterMember thisMember;
@@ -1608,8 +1609,11 @@ final class ConsensusModuleAgent
             {
                 state(ConsensusModule.State.ACTIVE, "ReplayClusterAction.ACTIVE");
             }
-            else if (ClusterAction.SNAPSHOT == action && CLUSTER_ACTION_FLAGS_DEFAULT == flags)
+            else if (ClusterAction.SNAPSHOT == action &&
+                (CLUSTER_ACTION_FLAGS_DEFAULT == flags ||
+                    (ctx.takeStandbySnapshots() && 0 != (flags & CLUSTER_ACTION_FLAGS_STANDBY_SNAPSHOT))))
             {
+                snapshotActionFlags = flags;
                 state(ConsensusModule.State.SNAPSHOT, "ReplayClusterAction.SNAPSHOT");
                 totalSnapshotDurationTracker.onSnapshotBegin(clusterClock.timeNanos());
                 if (0 == serviceCount)
@@ -2572,6 +2576,7 @@ final class ConsensusModuleAgent
                     final long timestamp = clusterClock.time();
                     if (appendAction(ClusterAction.SNAPSHOT, timestamp, CLUSTER_ACTION_FLAGS_DEFAULT))
                     {
+                        snapshotActionFlags = CLUSTER_ACTION_FLAGS_DEFAULT;
                         offerPositionAndPreviousState(logPublisher.position(), state);
                         state(ConsensusModule.State.SNAPSHOT, "ClusterControl.SNAPSHOT");
                         totalSnapshotDurationTracker.onSnapshotBegin(nowNs);
@@ -2594,6 +2599,7 @@ final class ConsensusModuleAgent
                     final long timestamp = clusterClock.time();
                     if (appendAction(ClusterAction.SNAPSHOT, timestamp, CLUSTER_ACTION_FLAGS_DEFAULT))
                     {
+                        snapshotActionFlags = CLUSTER_ACTION_FLAGS_DEFAULT;
                         final long position = logPublisher.position();
 
                         clusterTermination = new ClusterTermination(nowNs + ctx.terminationTimeoutNs());
@@ -3179,7 +3185,7 @@ final class ConsensusModuleAgent
         {
             try
             {
-                takeSnapshot(timestamp, logPosition, serviceAcks);
+                takeSnapshot(timestamp, logPosition, serviceAcks, snapshotActionFlags);
             }
             catch (final RuntimeException ex)
             {
@@ -3209,6 +3215,7 @@ final class ConsensusModuleAgent
         else
         {
             state(ConsensusModule.State.ACTIVE, "snapshot complete");
+            snapshotActionFlags = CLUSTER_ACTION_FLAGS_DEFAULT;
             if (Cluster.Role.LEADER == role)
             {
                 ClusterControl.ToggleState.reset(controlToggle);
@@ -3227,7 +3234,11 @@ final class ConsensusModuleAgent
         return ServiceAck.areAllRelevantIdsNonNull("failed to take snapshot", serviceAcks, ctx.errorLog());
     }
 
-    private void takeSnapshot(final long timestamp, final long logPosition, final ServiceAck[] serviceAcks)
+    private void takeSnapshot(
+        final long timestamp,
+        final long logPosition,
+        final ServiceAck[] serviceAcks,
+        final int flags)
     {
         final long recordingId;
         try (ExclusivePublication publication = aeron.addExclusivePublication(
@@ -3250,16 +3261,46 @@ final class ConsensusModuleAgent
         }
 
         final long termBaseLogPosition = recordingLog.getTermEntry(leadershipTermId).termBaseLogPosition;
+        final boolean isStandbySnapshot = 0 != (flags & CLUSTER_ACTION_FLAGS_STANDBY_SNAPSHOT);
+        final String standbySnapshotArchiveEndpoint = ctx.standbySnapshotArchiveEndpoint();
 
         for (int serviceId = serviceAcks.length - 1; serviceId >= 0; serviceId--)
         {
             final long snapshotId = serviceAcks[serviceId].relevantId();
-            recordingLog.appendSnapshot(
-                snapshotId, leadershipTermId, termBaseLogPosition, logPosition, timestamp, serviceId);
+            if (isStandbySnapshot)
+            {
+                recordingLog.appendStandbySnapshot(
+                    snapshotId,
+                    leadershipTermId,
+                    termBaseLogPosition,
+                    logPosition,
+                    timestamp,
+                    serviceId,
+                    standbySnapshotArchiveEndpoint);
+            }
+            else
+            {
+                recordingLog.appendSnapshot(
+                    snapshotId, leadershipTermId, termBaseLogPosition, logPosition, timestamp, serviceId);
+            }
         }
 
-        recordingLog.appendSnapshot(
-            recordingId, leadershipTermId, termBaseLogPosition, logPosition, timestamp, SERVICE_ID);
+        if (isStandbySnapshot)
+        {
+            recordingLog.appendStandbySnapshot(
+                recordingId,
+                leadershipTermId,
+                termBaseLogPosition,
+                logPosition,
+                timestamp,
+                SERVICE_ID,
+                standbySnapshotArchiveEndpoint);
+        }
+        else
+        {
+            recordingLog.appendSnapshot(
+                recordingId, leadershipTermId, termBaseLogPosition, logPosition, timestamp, SERVICE_ID);
+        }
 
         recordingLog.force(ctx.fileSyncLevel());
         recoveryPlan = recordingLog.createRecoveryPlan(archive, serviceCount, Aeron.NULL_VALUE);
