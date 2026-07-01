@@ -976,6 +976,20 @@ public final class ConsensusModule implements AutoCloseable
             "aeron.cluster.accept.standby.snapshots";
 
         /**
+         * Property name of enabling standby snapshot taking by this consensus module.
+         */
+        @Config(defaultType = DefaultType.BOOLEAN, defaultBoolean = false)
+        public static final String CLUSTER_TAKE_STANDBY_SNAPSHOTS_PROP_NAME =
+            "aeron.cluster.take.standby.snapshots";
+
+        /**
+         * Property name of the archive endpoint recorded for locally taken standby snapshots.
+         */
+        @Config(defaultType = DefaultType.STRING, defaultString = "")
+        public static final String CLUSTER_STANDBY_SNAPSHOT_ARCHIVE_ENDPOINT_PROP_NAME =
+            "aeron.cluster.standby.snapshot.archive.endpoint";
+
+        /**
          * Property name of setting {@link ClusterClock}. Should specify a fully qualified class name.
          * Defaults to {@link MillisecondClusterClock}.
          *
@@ -1504,6 +1518,26 @@ public final class ConsensusModule implements AutoCloseable
         }
 
         /**
+         * If this node should take snapshots for standby-only snapshot actions.
+         *
+         * @return value from property {@link #CLUSTER_TAKE_STANDBY_SNAPSHOTS_PROP_NAME} or false if not set.
+         */
+        public static boolean takeStandbySnapshots()
+        {
+            return Boolean.getBoolean(CLUSTER_TAKE_STANDBY_SNAPSHOTS_PROP_NAME);
+        }
+
+        /**
+         * Archive endpoint to record for locally taken standby snapshots.
+         *
+         * @return value from property {@link #CLUSTER_STANDBY_SNAPSHOT_ARCHIVE_ENDPOINT_PROP_NAME}.
+         */
+        public static String standbySnapshotArchiveEndpoint()
+        {
+            return System.getProperty(CLUSTER_STANDBY_SNAPSHOT_ARCHIVE_ENDPOINT_PROP_NAME, "");
+        }
+
+        /**
          * Create a new {@link ConsensusModuleExtension} based on the configured
          * {@link #CONSENSUS_MODULE_EXTENSION_CLASS_NAME_PROP_NAME}.
          *
@@ -1673,6 +1707,8 @@ public final class ConsensusModule implements AutoCloseable
         private boolean useAgentInvoker = false;
         private ConsensusModuleStateExport bootstrapState = null;
         private boolean acceptStandbySnapshots = Configuration.acceptStandbySnapshots();
+        private boolean takeStandbySnapshots = Configuration.takeStandbySnapshots();
+        private String standbySnapshotArchiveEndpoint = Configuration.standbySnapshotArchiveEndpoint();
         private boolean enableControlOnConsensusChannel = Configuration.enableControlOnConsensusChannel();
         private boolean enableControlOnLogChannel = Configuration.enableControlOnLogChannel();
 
@@ -1752,6 +1788,19 @@ public final class ConsensusModule implements AutoCloseable
             if (null == clusterMembers)
             {
                 throw new ClusterException("ConsensusModule.Context.clusterMembers must be set");
+            }
+
+            if (takeStandbySnapshots && Strings.isEmpty(standbySnapshotArchiveEndpoint))
+            {
+                throw new ClusterException(
+                    "standbySnapshotArchiveEndpoint must be set when takeStandbySnapshots is enabled");
+            }
+
+            if (takeStandbySnapshots && standbySnapshotArchiveEndpoint.length() > RecordingLog.MAX_ENDPOINT_LENGTH)
+            {
+                throw new ClusterException(
+                    "standbySnapshotArchiveEndpoint is too long: " +
+                    standbySnapshotArchiveEndpoint.length() + " vs " + RecordingLog.MAX_ENDPOINT_LENGTH);
             }
 
             if (deleteDirOnStart)
@@ -4306,6 +4355,61 @@ public final class ConsensusModule implements AutoCloseable
         }
 
         /**
+         * Indicate whether this node should take standby snapshots when replaying standby-only snapshot actions.
+         *
+         * @return <code>true</code> if this node should take standby snapshots, <code>false</code> otherwise.
+         * @see Configuration#CLUSTER_TAKE_STANDBY_SNAPSHOTS_PROP_NAME
+         * @see Configuration#takeStandbySnapshots()
+         */
+        @Config(id = "CLUSTER_TAKE_STANDBY_SNAPSHOTS")
+        public boolean takeStandbySnapshots()
+        {
+            return takeStandbySnapshots;
+        }
+
+        /**
+         * Indicate whether this node should take standby snapshots when replaying standby-only snapshot actions.
+         *
+         * @param takeStandbySnapshots <code>true</code> if this node should take standby snapshots,
+         *                             <code>false</code> otherwise.
+         * @return this for a fluent API.
+         * @see Configuration#CLUSTER_TAKE_STANDBY_SNAPSHOTS_PROP_NAME
+         * @see Configuration#takeStandbySnapshots()
+         */
+        public ConsensusModule.Context takeStandbySnapshots(final boolean takeStandbySnapshots)
+        {
+            this.takeStandbySnapshots = takeStandbySnapshots;
+            return this;
+        }
+
+        /**
+         * Archive endpoint recorded for locally taken standby snapshots.
+         *
+         * @return archive endpoint recorded in standby snapshot entries.
+         * @see Configuration#CLUSTER_STANDBY_SNAPSHOT_ARCHIVE_ENDPOINT_PROP_NAME
+         * @see Configuration#standbySnapshotArchiveEndpoint()
+         */
+        @Config(id = "CLUSTER_STANDBY_SNAPSHOT_ARCHIVE_ENDPOINT")
+        public String standbySnapshotArchiveEndpoint()
+        {
+            return standbySnapshotArchiveEndpoint;
+        }
+
+        /**
+         * Archive endpoint recorded for locally taken standby snapshots.
+         *
+         * @param standbySnapshotArchiveEndpoint archive endpoint recorded in standby snapshot entries.
+         * @return this for a fluent API.
+         * @see Configuration#CLUSTER_STANDBY_SNAPSHOT_ARCHIVE_ENDPOINT_PROP_NAME
+         * @see Configuration#standbySnapshotArchiveEndpoint()
+         */
+        public ConsensusModule.Context standbySnapshotArchiveEndpoint(final String standbySnapshotArchiveEndpoint)
+        {
+            this.standbySnapshotArchiveEndpoint = standbySnapshotArchiveEndpoint;
+            return this;
+        }
+
+        /**
          * Get the counter used to track standby snapshots accepted by this node.
          *
          * @return the counter for standby snapshots.
@@ -4655,6 +4759,8 @@ public final class ConsensusModule implements AutoCloseable
                 "\n    totalSnapshotDurationThresholdNs=" + totalSnapshotDurationThresholdNs +
                 "\n    totalSnapshotDurationTracker=" + totalSnapshotDurationTracker +
                 "\n    acceptStandbySnapshots=" + acceptStandbySnapshots +
+                "\n    takeStandbySnapshots=" + takeStandbySnapshots +
+                "\n    standbySnapshotArchiveEndpoint='" + standbySnapshotArchiveEndpoint + '\'' +
                 "\n    bootstrapState=" + bootstrapState +
                 "\n}";
         }

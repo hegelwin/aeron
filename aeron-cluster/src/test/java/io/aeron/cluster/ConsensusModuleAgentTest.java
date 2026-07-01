@@ -31,6 +31,7 @@ import io.aeron.cluster.codecs.EventCode;
 import io.aeron.cluster.service.Cluster;
 import io.aeron.cluster.service.ClusterMarkFile;
 import io.aeron.cluster.service.ClusterTerminationException;
+import io.aeron.cluster.service.SnapshotDurationTracker;
 import io.aeron.driver.DutyCycleTracker;
 import io.aeron.logbuffer.ControlledFragmentHandler;
 import io.aeron.logbuffer.Header;
@@ -433,6 +434,27 @@ class ConsensusModuleAgentTest
 
         agent.onReplayClusterAction(-1, 2048, 0, ClusterAction.SNAPSHOT, CLUSTER_ACTION_FLAGS_STANDBY_SNAPSHOT);
         assertEquals(ConsensusModule.State.ACTIVE.code(), stateCounter.get());
+    }
+
+    @Test
+    void shouldEnterSnapshotStateForStandbySnapshotWhenConfigured()
+    {
+        final TestClusterClock clock = new TestClusterClock(TimeUnit.MILLISECONDS);
+        final Counter stateCounter = newCounter("standby state counter", CLUSTER_CONSENSUS_MODULE_STATE_TYPE_ID);
+
+        ctx.moduleStateCounter(stateCounter)
+            .epochClock(clock.asEpochClock())
+            .clusterClock(clock)
+            .totalSnapshotDurationTracker(mock(SnapshotDurationTracker.class))
+            .takeStandbySnapshots(true)
+            .standbySnapshotArchiveEndpoint("standby:9006");
+
+        final ConsensusModuleAgent agent = new ConsensusModuleAgent(ctx);
+        agent.state(ConsensusModule.State.ACTIVE, "");
+
+        agent.onReplayClusterAction(-1, 2048, 0, ClusterAction.SNAPSHOT, CLUSTER_ACTION_FLAGS_STANDBY_SNAPSHOT);
+
+        assertEquals(ConsensusModule.State.SNAPSHOT.code(), stateCounter.get());
     }
 
     @Test
