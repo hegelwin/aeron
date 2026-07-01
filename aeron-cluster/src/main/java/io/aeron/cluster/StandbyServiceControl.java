@@ -51,6 +51,14 @@ public final class StandbyServiceControl implements AutoCloseable
     private ServiceAckHandler serviceAckHandler = null;
     private RuntimeException serviceAckFailure = null;
 
+    /**
+     * Create a standby service control adapter over the clustered service control streams.
+     *
+     * @param aeron client used to create control publications and subscriptions.
+     * @param controlChannel channel shared by the consensus-module and service control streams.
+     * @param serviceStreamId stream id for messages sent to the clustered service container.
+     * @param consensusModuleStreamId stream id for service acknowledgements returned to the control owner.
+     */
     public StandbyServiceControl(
         final Aeron aeron,
         final String controlChannel,
@@ -85,6 +93,18 @@ public final class StandbyServiceControl implements AutoCloseable
         }
     }
 
+    /**
+     * Join a replicated log as a non-voting standby service.
+     *
+     * @param logPosition starting log position.
+     * @param maxLogPosition maximum log position to consume.
+     * @param memberId standby member id to expose to the service container.
+     * @param logSessionId session id of the replicated log image.
+     * @param logStreamId stream id of the replicated log.
+     * @param isStartup true when this join is part of startup recovery.
+     * @param role role exposed to the clustered service.
+     * @param logChannel channel for the replicated log.
+     */
     public void joinStandbyLog(
         final long logPosition,
         final long maxLogPosition,
@@ -196,9 +216,21 @@ public final class StandbyServiceControl implements AutoCloseable
         }
     }
 
+    /**
+     * Receives service acknowledgements emitted by the controlled standby service container.
+     */
     @FunctionalInterface
     public interface ServiceAckHandler
     {
-        void onServiceAck(long logPosition, long timestamp, long ackId, long recordingId, int serviceId);
+        /**
+         * Handle one service acknowledgement.
+         *
+         * @param logPosition acknowledged log position.
+         * @param timestamp cluster timestamp carried by the acknowledgement.
+         * @param ackId service acknowledgement id.
+         * @param relevantId acknowledgement relevant id, such as a snapshot recording id or service client id.
+         * @param serviceId service id that emitted the acknowledgement.
+         */
+        void onServiceAck(long logPosition, long timestamp, long ackId, long relevantId, int serviceId);
     }
 }
