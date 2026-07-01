@@ -16,13 +16,14 @@
 package io.aeron.cluster;
 
 import io.aeron.Aeron;
-import io.aeron.FragmentAssembler;
+import io.aeron.ControlledFragmentAssembler;
 import io.aeron.Publication;
 import io.aeron.Subscription;
 import io.aeron.cluster.client.ClusterException;
 import io.aeron.cluster.codecs.MessageHeaderDecoder;
 import io.aeron.cluster.codecs.ServiceAckDecoder;
 import io.aeron.cluster.service.Cluster;
+import io.aeron.logbuffer.ControlledFragmentHandler;
 import io.aeron.logbuffer.Header;
 import org.agrona.CloseHelper;
 import org.agrona.DirectBuffer;
@@ -45,9 +46,10 @@ public final class StandbyServiceControl implements AutoCloseable
     private final ServiceAckDecoder serviceAckDecoder = new ServiceAckDecoder();
     private final Subscription serviceAckSubscription;
     private final ServiceProxy serviceProxy;
-    private final FragmentAssembler fragmentAssembler = new FragmentAssembler(this::onFragment);
+    private final ControlledFragmentAssembler fragmentAssembler = new ControlledFragmentAssembler(this::onFragment);
 
     private ServiceAckHandler serviceAckHandler = null;
+    private RuntimeException serviceAckFailure = null;
 
     public StandbyServiceControl(
         final Aeron aeron,
@@ -66,9 +68,21 @@ public final class StandbyServiceControl implements AutoCloseable
             throw new ClusterException("service control stream ids must be positive");
         }
 
-        final Publication servicePublication = aeron.addPublication(controlChannel, serviceStreamId);
-        this.serviceProxy = new ServiceProxy(servicePublication);
-        this.serviceAckSubscription = aeron.addSubscription(controlChannel, consensusModuleStreamId);
+        ServiceProxy proxy = null;
+        Subscription subscription = null;
+        try
+        {
+            proxy = new ServiceProxy(aeron.addPublication(controlChannel, serviceStreamId));
+            subscription = aeron.addSubscription(controlChannel, consensusModuleStreamId);
+            this.serviceProxy = proxy;
+            this.serviceAckSubscription = subscription;
+        }
+        catch (final RuntimeException | Error ex)
+        {
+            CloseHelper.quietClose(subscription);
+            CloseHelper.quietClose(proxy);
+            throw ex;
+        }
     }
 
     public void joinStandbyLog(
@@ -100,12 +114,31 @@ public final class StandbyServiceControl implements AutoCloseable
             true);
     }
 
+    /**
+     * Poll service acknowledgements for standby control.
+     * <p>
+     * If decoding or the handler throws a {@link RuntimeException}, then the
+     * current complete acknowledgement message is aborted and the same
+     * exception is rethrown after polling returns. Later complete
+     * acknowledgement messages in the same poll are aborted without dispatch so
+     * the failed acknowledgement can be retried by the caller.
+     * {@link Error}s are not part of the retry contract.
+     *
+     * @param handler to receive service acknowledgements.
+     * @return number of fragments read by the subscription.
+     */
     public int pollServiceAcks(final ServiceAckHandler handler)
     {
         serviceAckHandler = Objects.requireNonNull(handler, "handler");
+        serviceAckFailure = null;
         try
         {
-            return serviceAckSubscription.poll(fragmentAssembler, FRAGMENT_LIMIT);
+            final int fragments = serviceAckSubscription.controlledPoll(fragmentAssembler, FRAGMENT_LIMIT);
+            if (null != serviceAckFailure)
+            {
+                throw serviceAckFailure;
+            }
+            return fragments;
         }
         finally
         {
@@ -119,31 +152,47 @@ public final class StandbyServiceControl implements AutoCloseable
         CloseHelper.quietClose(serviceProxy);
     }
 
-    private void onFragment(final DirectBuffer buffer, final int offset, final int length, final Header header)
+    private ControlledFragmentHandler.Action onFragment(
+        final DirectBuffer buffer, final int offset, final int length, final Header header)
     {
-        messageHeaderDecoder.wrap(buffer, offset);
-
-        final int schemaId = messageHeaderDecoder.schemaId();
-        if (schemaId != MessageHeaderDecoder.SCHEMA_ID)
+        if (null != serviceAckFailure)
         {
-            throw new ClusterException(
-                "expected schemaId=" + MessageHeaderDecoder.SCHEMA_ID + ", actual=" + schemaId);
+            return ControlledFragmentHandler.Action.ABORT;
         }
 
-        if (ServiceAckDecoder.TEMPLATE_ID == messageHeaderDecoder.templateId())
+        try
         {
-            serviceAckDecoder.wrap(
-                buffer,
-                offset + MessageHeaderDecoder.ENCODED_LENGTH,
-                messageHeaderDecoder.blockLength(),
-                messageHeaderDecoder.version());
+            messageHeaderDecoder.wrap(buffer, offset);
 
-            serviceAckHandler.onServiceAck(
-                serviceAckDecoder.logPosition(),
-                serviceAckDecoder.timestamp(),
-                serviceAckDecoder.ackId(),
-                serviceAckDecoder.relevantId(),
-                serviceAckDecoder.serviceId());
+            final int schemaId = messageHeaderDecoder.schemaId();
+            if (schemaId != MessageHeaderDecoder.SCHEMA_ID)
+            {
+                throw new ClusterException(
+                    "expected schemaId=" + MessageHeaderDecoder.SCHEMA_ID + ", actual=" + schemaId);
+            }
+
+            if (ServiceAckDecoder.TEMPLATE_ID == messageHeaderDecoder.templateId())
+            {
+                serviceAckDecoder.wrap(
+                    buffer,
+                    offset + MessageHeaderDecoder.ENCODED_LENGTH,
+                    messageHeaderDecoder.blockLength(),
+                    messageHeaderDecoder.version());
+
+                serviceAckHandler.onServiceAck(
+                    serviceAckDecoder.logPosition(),
+                    serviceAckDecoder.timestamp(),
+                    serviceAckDecoder.ackId(),
+                    serviceAckDecoder.relevantId(),
+                    serviceAckDecoder.serviceId());
+            }
+
+            return ControlledFragmentHandler.Action.COMMIT;
+        }
+        catch (final RuntimeException ex)
+        {
+            serviceAckFailure = ex;
+            return ControlledFragmentHandler.Action.ABORT;
         }
     }
 
