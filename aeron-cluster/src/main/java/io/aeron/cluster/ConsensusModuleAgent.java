@@ -144,6 +144,7 @@ final class ConsensusModuleAgent
     private long slowTickDeadlineNs = 0;
     private long markFileUpdateDeadlineNs = 0;
     private int snapshotActionFlags = CLUSTER_ACTION_FLAGS_DEFAULT;
+    private boolean ownsLogRecording = true;
 
     private final ClusterMember[] activeMembers;
     private final ClusterMember thisMember;
@@ -324,9 +325,7 @@ final class ConsensusModuleAgent
      */
     public void onStart()
     {
-        archive = AeronArchive.connect(ctx.archiveContext().clone());
-        recordingSignalPoller = new RecordingSignalPoller(
-            archive.controlSessionId(), archive.controlResponsePoller().subscription());
+        connectArchive();
 
         final long lastTermRecordingId = recordingLog.findLastTermRecordingId();
         if (NULL_VALUE != lastTermRecordingId)
@@ -334,15 +333,7 @@ final class ConsensusModuleAgent
             archive.tryStopRecordingByIdentity(lastTermRecordingId);
         }
 
-        if (null == ctx.bootstrapState())
-        {
-            replicateStandbySnapshotsForStartup();
-            recoveryPlan = recoverFromSnapshotAndLog();
-        }
-        else
-        {
-            recoveryPlan = recoverFromBootstrapState();
-        }
+        recover(true);
 
         ClusterMember.addConsensusPublications(
             activeMembers,
@@ -374,21 +365,165 @@ final class ConsensusModuleAgent
 
         election.doWork(clusterClock.timeNanos());
         state(ConsensusModule.State.ACTIVE, "started");
+        connectExtensionArchive("-ext");
+        finishRecoveryStart();
+    }
 
+    void onStartStandbySnapshot()
+    {
+        connectArchive();
+        recover(false);
+        state(ConsensusModule.State.ACTIVE, "standby snapshot replay ready");
+        connectExtensionArchive("-standby-snapshot-ext");
+        finishRecoveryStart();
+    }
+
+    private void connectArchive()
+    {
+        archive = AeronArchive.connect(ctx.archiveContext().clone());
+        recordingSignalPoller = new RecordingSignalPoller(
+            archive.controlSessionId(), archive.controlResponsePoller().subscription());
+    }
+
+    private void recover(final boolean replicateStandbySnapshots)
+    {
+        if (null == ctx.bootstrapState())
+        {
+            if (replicateStandbySnapshots)
+            {
+                replicateStandbySnapshotsForStartup();
+            }
+            recoveryPlan = recoverFromSnapshotAndLog();
+        }
+        else
+        {
+            recoveryPlan = recoverFromBootstrapState();
+        }
+    }
+
+    private void connectExtensionArchive(final String aliasSuffix)
+    {
         if (null != consensusModuleExtension)
         {
             final AeronArchive.Context extensionArchiveCtx = ctx.archiveContext().clone();
 
-            final Function<String, String> suffix = (alias) -> null != alias ? alias + "-ext" : null;
+            final Function<String, String> suffix = (alias) -> null != alias ? alias + aliasSuffix : null;
             extensionArchiveCtx
                 .controlRequestChannel(transformAlias(extensionArchiveCtx.controlRequestChannel(), suffix))
                 .controlResponseChannel(transformAlias(extensionArchiveCtx.controlResponseChannel(), suffix));
 
             extensionArchive = AeronArchive.connect(extensionArchiveCtx);
         }
+    }
 
+    private void finishRecoveryStart()
+    {
         unavailableCounterHandlerRegistrationId = aeron.addUnavailableCounterHandler(this::onUnavailableCounter);
         dutyCycleTracker.update(clusterClock.timeNanos());
+    }
+
+    void runStandbySnapshotReplay(final long targetLogPosition)
+    {
+        if (null == recoveryPlan)
+        {
+            throw new ClusterException("standby snapshot replay requires recovered consensus-module state");
+        }
+        if (null == recoveryPlan.log())
+        {
+            throw new ClusterException("standby snapshot replay requires a local log recording");
+        }
+
+        final long startPosition = commitPosition.getPlain();
+        if (targetLogPosition < startPosition)
+        {
+            throw new ClusterException(
+                "standby snapshot target is before recovered position: targetLogPosition=" + targetLogPosition +
+                " recoveredPosition=" + startPosition);
+        }
+
+        if (targetLogPosition > startPosition)
+        {
+            try (LogReplay logReplay = newStandbyLogReplay(startPosition, targetLogPosition))
+            {
+                idleStrategy.reset();
+                while (!logReplay.isDone())
+                {
+                    idle(logReplay.doWork());
+                    checkInterruptStatus();
+                    aeronClientInvoker.invoke();
+                    if (aeron.isClosed())
+                    {
+                        throw new AgentTerminationException("unexpected Aeron close");
+                    }
+                }
+            }
+        }
+
+        runLocalStandbySnapshotAction(targetLogPosition);
+    }
+
+    private void runLocalStandbySnapshotAction(final long targetLogPosition)
+    {
+        final long timestamp = clusterClock.time();
+        final int actionLength = LogPublisher.clusterActionAlignedLength();
+        final long actionAppendPosition = targetLogPosition + actionLength;
+        final ChannelUri channelUri = ChannelUri.parse(ctx.replayChannel());
+        channelUri.put(ALIAS_PARAM_NAME, "standby-snapshot-action");
+
+        final RecordingLog.Log clusterLog = recoveryPlan.log();
+        channelUri.initialPosition(targetLogPosition, clusterLog.initialTermId(), clusterLog.termBufferLength());
+        if (0 != clusterLog.mtuLength())
+        {
+            channelUri.put(MTU_LENGTH_PARAM_NAME, Integer.toString(clusterLog.mtuLength()));
+        }
+
+        final LogPublisher standbyActionPublisher = new LogPublisher(channelUri.toString());
+        try
+        {
+            standbyActionPublisher.publication(aeron.addExclusivePublication(channelUri.toString(), ctx.replayStreamId()));
+            awaitServicesReady(
+                channelUri.toString(),
+                ctx.replayStreamId(),
+                standbyActionPublisher.sessionId(),
+                targetLogPosition,
+                actionAppendPosition,
+                false,
+                Cluster.Role.FOLLOWER,
+                true);
+
+            serviceProxy.requestServiceAck(targetLogPosition);
+            if (!standbyActionPublisher.appendClusterAction(
+                leadershipTermId,
+                targetLogPosition,
+                timestamp,
+                ClusterAction.SNAPSHOT,
+                CLUSTER_ACTION_FLAGS_STANDBY_SNAPSHOT))
+            {
+                throw new ClusterException("failed to append local standby snapshot action");
+            }
+
+            onReplayClusterAction(
+                leadershipTermId,
+                targetLogPosition,
+                timestamp,
+                ClusterAction.SNAPSHOT,
+                CLUSTER_ACTION_FLAGS_STANDBY_SNAPSHOT);
+
+            while (ConsensusModule.State.SNAPSHOT == state)
+            {
+                idle(consensusModuleAdapter.poll());
+                checkInterruptStatus();
+                aeronClientInvoker.invoke();
+                if (aeron.isClosed())
+                {
+                    throw new AgentTerminationException("unexpected Aeron close");
+                }
+            }
+        }
+        finally
+        {
+            standbyActionPublisher.disconnect(ctx.countedErrorHandler());
+        }
     }
 
     /**
@@ -1841,6 +1976,19 @@ final class ConsensusModuleAgent
         final boolean isStartup,
         final Cluster.Role role)
     {
+        awaitServicesReady(logChannel, streamId, logSessionId, logPosition, maxLogPosition, isStartup, role, false);
+    }
+
+    void awaitServicesReady(
+        final String logChannel,
+        final int streamId,
+        final int logSessionId,
+        final long logPosition,
+        final long maxLogPosition,
+        final boolean isStartup,
+        final Cluster.Role role,
+        final boolean isStandby)
+    {
         if (serviceCount > 0)
         {
             serviceProxy.joinLog(
@@ -1852,7 +2000,7 @@ final class ConsensusModuleAgent
                 isStartup,
                 role,
                 logChannel,
-                false);
+                isStandby);
 
             expectedAckPosition = logPosition;
 
@@ -1874,6 +2022,11 @@ final class ConsensusModuleAgent
     LogReplay newLogReplay(final long logPosition, final long appendPosition)
     {
         return new LogReplay(archive, logRecordingId, logPosition, appendPosition, logAdapter, ctx);
+    }
+
+    LogReplay newStandbyLogReplay(final long logPosition, final long appendPosition)
+    {
+        return new LogReplay(archive, logRecordingId, logPosition, appendPosition, logAdapter, ctx, true);
     }
 
     int replayLogPoll(final LogAdapter logAdapter, final long stopPosition)
@@ -1910,6 +2063,7 @@ final class ConsensusModuleAgent
         if (NULL_VALUE != recordingId)
         {
             logRecordingId = recordingId;
+            ownsLogRecording = NULL_VALUE != logSubscriptionId;
         }
     }
 
@@ -3478,7 +3632,7 @@ final class ConsensusModuleAgent
 
             logSubscriptionId = NULL_VALUE;
         }
-        else if (NULL_VALUE != logRecordingId && archive.archiveProxy().publication().isConnected())
+        else if (ownsLogRecording && NULL_VALUE != logRecordingId && archive.archiveProxy().publication().isConnected())
         {
             try
             {

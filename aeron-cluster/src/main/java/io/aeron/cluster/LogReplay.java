@@ -24,7 +24,7 @@ import io.aeron.cluster.service.Cluster;
 import org.agrona.CloseHelper;
 import org.agrona.concurrent.CountedErrorHandler;
 
-final class LogReplay
+final class LogReplay implements AutoCloseable
 {
     private final AeronArchive archive;
     private final long startPosition;
@@ -35,6 +35,7 @@ final class LogReplay
     private final ConsensusModule.Context ctx;
     private final LogAdapter logAdapter;
     private final Subscription logSubscription;
+    private final boolean isStandby;
 
     LogReplay(
         final AeronArchive archive,
@@ -44,12 +45,25 @@ final class LogReplay
         final LogAdapter logAdapter,
         final ConsensusModule.Context ctx)
     {
+        this(archive, recordingId, startPosition, stopPosition, logAdapter, ctx, false);
+    }
+
+    LogReplay(
+        final AeronArchive archive,
+        final long recordingId,
+        final long startPosition,
+        final long stopPosition,
+        final LogAdapter logAdapter,
+        final ConsensusModule.Context ctx,
+        final boolean isStandby)
+    {
         this.archive = archive;
         this.startPosition = startPosition;
         this.stopPosition = stopPosition;
         this.logAdapter = logAdapter;
         this.consensusModuleAgent = logAdapter.consensusModuleAgent();
         this.ctx = ctx;
+        this.isStandby = isStandby;
 
         final String channel = ctx.replayChannel();
         final int streamId = ctx.replayStreamId();
@@ -59,7 +73,7 @@ final class LogReplay
         logSubscription = ctx.aeron().addSubscription(ChannelUri.addSessionId(channel, logSessionId), streamId);
     }
 
-    void close()
+    public void close()
     {
         final CountedErrorHandler errorHandler = ctx.countedErrorHandler();
         try
@@ -98,7 +112,8 @@ final class LogReplay
                     startPosition,
                     stopPosition,
                     true,
-                    Cluster.Role.FOLLOWER);
+                    Cluster.Role.FOLLOWER,
+                    isStandby);
 
                 workCount += 1;
             }
