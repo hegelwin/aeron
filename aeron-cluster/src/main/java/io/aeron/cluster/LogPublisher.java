@@ -244,14 +244,21 @@ final class LogPublisher
         final ClusterAction action,
         final int flags)
     {
+        return appendClusterAction(leadershipTermId, publication.position() + clusterActionAlignedLength(), timestamp, action, flags);
+    }
+
+    boolean appendClusterAction(
+        final long leadershipTermId,
+        final long logPosition,
+        final long timestamp,
+        final ClusterAction action,
+        final int flags)
+    {
         final int length = MessageHeaderEncoder.ENCODED_LENGTH + ClusterActionRequestEncoder.BLOCK_LENGTH;
-        final int fragmentLength = DataHeaderFlyweight.HEADER_LENGTH + length;
-        final int alignedFragmentLength = align(fragmentLength, FRAME_ALIGNMENT);
 
         int attempts = SEND_ATTEMPTS;
         do
         {
-            final long logPosition = publication.position() + alignedFragmentLength;
             final long position = publication.tryClaim(length, bufferClaim);
 
             if (position > 0)
@@ -273,6 +280,12 @@ final class LogPublisher
         while (--attempts > 0);
 
         return false;
+    }
+
+    static int clusterActionAlignedLength()
+    {
+        final int length = MessageHeaderEncoder.ENCODED_LENGTH + ClusterActionRequestEncoder.BLOCK_LENGTH;
+        return align(DataHeaderFlyweight.HEADER_LENGTH + length, FRAME_ALIGNMENT);
     }
 
     boolean appendNewLeadershipTermEvent(

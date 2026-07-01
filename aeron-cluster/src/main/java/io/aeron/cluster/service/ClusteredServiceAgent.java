@@ -826,7 +826,10 @@ final class ClusteredServiceAgent extends ClusteredServiceAgentRhsPadding implem
 
     private void closeLog()
     {
-        logPosition = Math.max(logAdapter.image().position(), logPosition);
+        if (CLUSTER_ACTION_FLAGS_STANDBY_SNAPSHOT != standbySnapshotFlags)
+        {
+            logPosition = Math.max(logAdapter.image().position(), logPosition);
+        }
         CloseHelper.close(ctx.countedErrorHandler(), logAdapter);
         disconnectEgress(ctx.countedErrorHandler());
         role(Role.FOLLOWER);
