@@ -491,7 +491,6 @@ final class ConsensusModuleAgent
                 Cluster.Role.FOLLOWER,
                 true);
 
-            serviceProxy.requestServiceAck(targetLogPosition);
             if (!standbyActionPublisher.appendClusterAction(
                 leadershipTermId,
                 targetLogPosition,
@@ -509,6 +508,9 @@ final class ConsensusModuleAgent
                 ClusterAction.SNAPSHOT,
                 CLUSTER_ACTION_FLAGS_STANDBY_SNAPSHOT);
 
+            // The local standby action is not quorum committed; expose it locally so services can consume and
+            // ack it.
+            setCommitPosition(leadershipTermId, actionAppendPosition);
             while (ConsensusModule.State.SNAPSHOT == state)
             {
                 idle(consensusModuleAdapter.poll());
